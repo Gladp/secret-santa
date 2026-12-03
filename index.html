@@ -40,14 +40,16 @@
   .muted { color: var(--muted); font-size: .92rem; }
   .err { color: var(--accent); font-weight: 600; }
   .ok { color: var(--green); font-weight: 600; }
-  .link { font-family: ui-monospace, Consolas, monospace; font-size: .8rem; word-break: break-all;
-          color: var(--muted); }
-  /* Reveal view */
-  .reveal { text-align: center; padding-top: 10vh; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: .85rem; word-break: break-all; }
+  .pill { font-size: .85rem; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); white-space: nowrap; }
+  .pill.yes { color: var(--green); border-color: var(--green); }
+  .reveal { text-align: center; padding-top: 8vh; }
+  .reveal select { max-width: 320px; margin: 0 auto 14px; display: block; }
   .gift { font-size: 4rem; }
   .name { font-size: 2.4rem; font-weight: 800; color: var(--accent); margin: 8px 0 18px; }
   .hidden { display: none; }
 </style>
+<script src="config.js"></script>
 </head>
 <body>
 <main id="app"></main>
@@ -55,83 +57,95 @@
 <script>
 (() => {
   const app = document.getElementById('app');
-  const STORE = 'secret-santa-admin-v1';
-
-  // ---------- encoding for per-person links ----------
-  // The link only carries ONE person's name and their match, scrambled so it
-  // isn't readable at a glance when you paste it into a chat. Exclusions and
-  // other people's matches are never put in any link.
-  const enc = new TextEncoder(), dec = new TextDecoder();
-  function b64u(bytes) { let s = ''; bytes.forEach(b => s += String.fromCharCode(b));
-    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
-  function unb64u(str) { str = str.replace(/-/g, '+').replace(/_/g, '/');
-    const s = atob(str); return Uint8Array.from(s, c => c.charCodeAt(0)); }
-  function scramble(obj) {
-    const data = enc.encode(JSON.stringify(obj));
-    const salt = crypto.getRandomValues(new Uint8Array(8));
-    const out = new Uint8Array(8 + data.length);
-    out.set(salt);
-    for (let i = 0; i < data.length; i++) out[8 + i] = data[i] ^ salt[i % 8] ^ ((i * 131) & 255);
-    return b64u(out);
-  }
-  function unscramble(str) {
-    const raw = unb64u(str), salt = raw.slice(0, 8), data = raw.slice(8);
-    for (let i = 0; i < data.length; i++) data[i] = data[i] ^ salt[i % 8] ^ ((i * 131) & 255);
-    return JSON.parse(dec.decode(data));
-  }
-
+  const STORE = 'secret-santa-admin-v2';
   const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-  // ---------- reveal mode (what participants see) ----------
-  const hash = location.hash.slice(1);
-  if (hash.startsWith('g=')) {
-    let info;
-    try { info = unscramble(hash.slice(2)); } catch (e) { info = null; }
-    if (!info || !info.g || !info.r) {
-      app.innerHTML = `<div class="reveal"><div class="gift">🎁</div><h1>That link doesn't look right</h1>
-        <p class="sub">Ask the organiser to send it again.</p></div>`;
+  let state = { names: [], excl: [], budget: '', date: '', api: '', key: '', drawn: false };
+  try { const s = JSON.parse(localStorage.getItem(STORE)); if (s) state = Object.assign(state, s); } catch (e) {}
+  const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) {} };
+  const apiUrl = () => (state.api || window.SANTA_API || '').trim();
+
+  async function call(body) {
+    const url = apiUrl();
+    if (!url) throw new Error('not_set_up');
+    const res = await fetch(url, { method: 'POST', body: JSON.stringify(body),
+                                   headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    return data;
+  }
+
+  if (location.hash === '#admin') admin(); else participant();
+
+  // ---------- Participant view: one link for everyone ----------
+  async function participant() {
+    app.innerHTML = `<div class="reveal"><div class="gift">🎅</div><h1>Secret Santa</h1><p class="sub">Loading…</p></div>`;
+    let data;
+    try { data = await call({ action: 'names' }); }
+    catch (e) {
+      app.innerHTML = `<div class="reveal"><div class="gift">🎅</div><h1>Secret Santa</h1>
+        <p class="sub">${e.message === 'not_set_up' ? "The draw hasn't been set up yet." : "Couldn't load the draw. Try again in a moment."}</p></div>`;
       return;
     }
-    document.title = 'Secret Santa for ' + info.g;
+    if (!data.names.length) {
+      app.innerHTML = `<div class="reveal"><div class="gift">🎅</div><h1>Secret Santa</h1>
+        <p class="sub">The draw hasn't happened yet. Check back soon!</p></div>`;
+      return;
+    }
     app.innerHTML = `
       <div class="reveal">
         <div class="gift">🎅</div>
-        <h1>Hi ${esc(info.g)}!</h1>
-        <p class="sub">Make sure nobody is looking over your shoulder.</p>
-        <button class="primary" id="show">Show who I'm buying for</button>
-        <div id="ans" class="hidden">
-          <p class="sub" style="margin:24px 0 0">You're Secret Santa for</p>
-          <div class="name">${esc(info.r)}</div>
-          ${info.b ? `<p>Budget: <strong>${esc(info.b)}</strong></p>` : ''}
-          ${info.d ? `<p>Exchange: <strong>${esc(info.d)}</strong></p>` : ''}
-          <p class="muted">Keep it secret! This link only shows your own match.</p>
-          <button class="small" id="hide">Hide it again</button>
-        </div>
+        <h1>Secret Santa</h1>
+        <p class="sub">Pick your name to see who you're buying for.<br>Make sure nobody is looking over your shoulder.</p>
+        <select id="who"><option value="">Choose your name…</option>
+          ${data.names.map(n => `<option value="${esc(n.name)}" ${n.opened ? 'disabled' : ''}>${esc(n.name)}${n.opened ? ' (already opened)' : ''}</option>`).join('')}
+        </select>
+        <div id="step"></div>
       </div>`;
-    const ans = document.getElementById('ans'), show = document.getElementById('show');
-    show.onclick = () => { ans.classList.remove('hidden'); show.classList.add('hidden'); };
-    document.getElementById('hide').onclick = () => { ans.classList.add('hidden'); show.classList.remove('hidden'); };
-    return;
+    const who = document.getElementById('who'), step = document.getElementById('step');
+    who.onchange = () => {
+      const n = who.value;
+      if (!n) { step.innerHTML = ''; return; }
+      step.innerHTML = `<p>Are you <strong>${esc(n)}</strong>? You can only reveal this once.</p>
+        <button class="primary" id="go">Yes, show me</button>`;
+      document.getElementById('go').onclick = () => reveal(n);
+    };
+    async function reveal(n) {
+      step.innerHTML = '<p class="muted">Opening…</p>';
+      who.disabled = true;
+      try {
+        const r = await call({ action: 'reveal', name: n });
+        app.innerHTML = `
+          <div class="reveal">
+            <div class="gift">🎁</div>
+            <h1>Hi ${esc(r.name)}!</h1>
+            <p class="sub" style="margin:16px 0 0">You're Secret Santa for</p>
+            <div class="name">${esc(r.match)}</div>
+            ${r.budget ? `<p>Budget: <strong>${esc(r.budget)}</strong></p>` : ''}
+            ${r.date ? `<p>Exchange: <strong>${esc(r.date)}</strong></p>` : ''}
+            <p class="muted">Write it down or take a screenshot: this page won't show it again.<br>Keep it secret!</p>
+          </div>`;
+      } catch (e) {
+        who.disabled = false;
+        step.innerHTML = e.message === 'already_opened'
+          ? `<p class="err">${esc(n)} has already been opened. If that wasn't you, ask the organiser to reset it.</p>`
+          : `<p class="err">Something went wrong. Please try again.</p>`;
+      }
+    }
   }
 
-  // ---------- admin mode (only works with data saved in the organiser's own browser) ----------
-  let state = { names: [], excl: [], budget: '', date: '', base: '', links: null };
-  try { const s = JSON.parse(localStorage.getItem(STORE)); if (s) state = Object.assign(state, s); } catch (e) {}
-  if (!state.base && /^https?:/.test(location.protocol)) state.base = location.origin + location.pathname;
-  const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) {} };
-
-  // Draw: everyone gives to exactly one other person, nobody draws themselves,
-  // no excluded pair. Random order + backtracking, so it always finds a valid
-  // draw if one exists.
+  // ---------- Admin view (#admin) ----------
+  // Names and exclusions are saved only in this browser. Only the final
+  // pairs are sent to the Google Sheet; exclusions never leave this browser.
   function draw(names, excl) {
     const blocked = new Set(excl.map(([a, b]) => a + '\u0000' + b));
-    const givers = [...names].sort(() => Math.random() - .5);
+    const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+    const givers = shuffle([...names]);
     const used = new Set(), result = {};
     function go(i) {
       if (i === givers.length) return true;
       const g = givers[i];
-      const options = names.filter(r => r !== g && !used.has(r) && !blocked.has(g + '\u0000' + r))
-                           .sort(() => Math.random() - .5);
+      const options = shuffle(names.filter(r => r !== g && !used.has(r) && !blocked.has(g + '\u0000' + r)));
       for (const r of options) {
         used.add(r); result[g] = r;
         if (go(i + 1)) return true;
@@ -142,124 +156,162 @@
     return go(0) ? result : null;
   }
 
-  function render(msg) {
-    const n = state.names;
-    app.innerHTML = `
-      <h1>🎄 Secret Santa</h1>
-      <p class="sub">Organiser setup. Everything on this page is saved only in this browser on this computer.</p>
+  function admin() {
+    if (!state.key) {
+      const b = crypto.getRandomValues(new Uint8Array(18));
+      state.key = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+      save();
+    }
+    let status = null, statusErr = '', redoArmed = false;
+    const shareUrl = location.origin + location.pathname;
 
-      <div class="card">
-        <h2>1. People</h2>
-        <form class="row" id="addName">
-          <input type="text" id="nameIn" placeholder="Add a name" maxlength="40" autocomplete="off">
-          <button class="primary" style="flex:0 0 auto">Add</button>
-        </form>
-        <ul class="list">${n.map((x, i) => `<li><span>${esc(x)}</span>
-          <button class="small" data-del-name="${i}">Remove</button></li>`).join('')}</ul>
-        <p class="muted">${n.length} ${n.length === 1 ? 'person' : 'people'}</p>
-      </div>
+    async function refresh() {
+      if (!apiUrl() || !state.drawn) { status = null; return render(); }
+      try { status = (await call({ action: 'status', key: state.key })).names; statusErr = ''; }
+      catch (e) { statusErr = e.message; }
+      render();
+    }
 
-      <div class="card">
-        <h2>2. Exclusions <span class="muted">(only you ever see these)</span></h2>
-        <div class="row">
-          <select id="exA"><option value="">Who…</option>${n.map(x => `<option>${esc(x)}</option>`).join('')}</select>
-          <span style="flex:0 0 auto" class="muted">can't draw</span>
-          <select id="exB"><option value="">…whom</option>${n.map(x => `<option>${esc(x)}</option>`).join('')}</select>
+    function render(msg) {
+      const n = state.names;
+      const opened = status ? status.filter(s => s.opened).length : 0;
+      app.innerHTML = `
+        <h1>🎄 Secret Santa</h1>
+        <p class="sub">Organiser page. Names and exclusions are saved only in this browser.</p>
+
+        <div class="card">
+          <h2>1. People</h2>
+          <form class="row" id="addName">
+            <input type="text" id="nameIn" placeholder="Add a name" maxlength="40" autocomplete="off">
+            <button class="primary" style="flex:0 0 auto">Add</button>
+          </form>
+          <ul class="list">${n.map((x, i) => `<li><span>${esc(x)}</span>
+            <button class="small" data-del-name="${i}">Remove</button></li>`).join('')}</ul>
+          <p class="muted">${n.length} ${n.length === 1 ? 'person' : 'people'}</p>
         </div>
-        <div class="row" style="margin-top:8px">
-          <label style="flex:1 1 auto;font-weight:400"><input type="checkbox" id="exBoth" checked> Both ways (e.g. couples)</label>
-          <button id="addEx" style="flex:0 0 auto">Add exclusion</button>
-        </div>
-        <ul class="list">${state.excl.map(([a, b], i) => `<li><span>${esc(a)} can't draw ${esc(b)}</span>
-          <button class="small" data-del-ex="${i}">Remove</button></li>`).join('')}</ul>
-      </div>
 
-      <div class="card">
-        <h2>3. Details <span class="muted">(optional, shown to everyone)</span></h2>
-        <div class="row">
-          <div><label for="budget">Budget</label><input type="text" id="budget" placeholder="e.g. £20" value="${esc(state.budget)}"></div>
-          <div><label for="date">Exchange date</label><input type="text" id="date" placeholder="e.g. Sat 20 Dec" value="${esc(state.date)}"></div>
+        <div class="card">
+          <h2>2. Exclusions <span class="muted">(only you ever see these)</span></h2>
+          <div class="row">
+            <select id="exA"><option value="">Who…</option>${n.map(x => `<option>${esc(x)}</option>`).join('')}</select>
+            <span style="flex:0 0 auto" class="muted">can't draw</span>
+            <select id="exB"><option value="">…whom</option>${n.map(x => `<option>${esc(x)}</option>`).join('')}</select>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label style="flex:1 1 auto;font-weight:400"><input type="checkbox" id="exBoth" checked> Both ways (e.g. couples)</label>
+            <button id="addEx" style="flex:0 0 auto">Add exclusion</button>
+          </div>
+          <ul class="list">${state.excl.map(([a, b], i) => `<li><span>${esc(a)} can't draw ${esc(b)}</span>
+            <button class="small" data-del-ex="${i}">Remove</button></li>`).join('')}</ul>
         </div>
-        <div style="margin-top:12px">
-          <label for="base">Web address where this page is hosted</label>
-          <input type="url" id="base" placeholder="https://your-site.example/" value="${esc(state.base)}">
-          <p class="muted">The personal links are built from this address.</p>
+
+        <div class="card">
+          <h2>3. Details <span class="muted">(optional, shown to everyone)</span></h2>
+          <div class="row">
+            <div><label for="budget">Budget</label><input type="text" id="budget" placeholder="e.g. £20" value="${esc(state.budget)}"></div>
+            <div><label for="date">Exchange date</label><input type="text" id="date" placeholder="e.g. Sat 20 Dec" value="${esc(state.date)}"></div>
+          </div>
+          ${window.SANTA_API ? '' : `
+          <div style="margin-top:12px">
+            <label for="api">Google Sheet web app URL</label>
+            <input type="url" id="api" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.api)}">
+          </div>`}
         </div>
-      </div>
 
-      <div class="card">
-        <h2>4. Draw</h2>
-        <button class="primary" id="drawBtn" ${n.length < 3 ? 'disabled' : ''}>${state.links ? 'Redo the draw' : 'Do the draw'}</button>
-        ${n.length < 3 ? '<p class="muted">Add at least 3 people.</p>' : ''}
-        ${msg ? `<p class="${msg.ok ? 'ok' : 'err'}">${esc(msg.text)}</p>` : ''}
-        ${state.links ? `
-          <p class="muted">Send each person their own link. The matches are not shown here, so you can play too without spoiling it.
-          Each link only reveals that one person's match.</p>
-          <ul class="list">${Object.entries(state.links).map(([g, url]) => `<li style="flex-wrap:wrap">
-            <div style="flex:1 1 220px"><strong>${esc(g)}</strong><div class="link">${esc(url)}</div></div>
-            <button class="small" data-copy="${esc(g)}">Copy link</button></li>`).join('')}</ul>` : ''}
-      </div>
-      <p class="muted">Tip: opening this page's address with no personal link just shows a blank setup to anyone else,
-      because your names and exclusions live only in your browser.</p>`;
+        <div class="card">
+          <h2>4. Draw</h2>
+          <button class="primary" id="drawBtn" ${n.length < 3 ? 'disabled' : ''}>${state.drawn ? 'Redo the draw' : 'Do the draw'}</button>
+          ${n.length < 3 ? '<p class="muted">Add at least 3 people.</p>' : ''}
+          ${msg ? `<p class="${msg.ok ? 'ok' : 'err'}">${esc(msg.text)}</p>` : ''}
+          ${state.drawn ? `
+            <p class="muted">Send everyone this one link. They pick their name and see only their own match.
+            The matches aren't shown to you here, so you can play too.</p>
+            <div class="row"><span class="mono" style="flex:1 1 220px">${esc(shareUrl)}</span>
+            <button class="small" id="copyShare" style="flex:0 0 auto">Copy link</button></div>` : ''}
+        </div>
 
-    document.getElementById('addName').onsubmit = e => {
-      e.preventDefault();
-      const v = document.getElementById('nameIn').value.trim();
-      if (!v) return;
-      if (n.some(x => x.toLowerCase() === v.toLowerCase())) return render({ text: v + ' is already on the list.' });
-      n.push(v); state.links = null; save(); render();
-      document.getElementById('nameIn').focus();
-    };
-    app.querySelectorAll('[data-del-name]').forEach(b => b.onclick = () => {
-      const gone = n.splice(+b.dataset.delName, 1)[0];
-      state.excl = state.excl.filter(([a, c]) => a !== gone && c !== gone);
-      state.links = null; save(); render();
-    });
-    document.getElementById('addEx').onclick = () => {
-      const a = document.getElementById('exA').value, b = document.getElementById('exB').value;
-      if (!a || !b) return render({ text: 'Pick two people for the exclusion.' });
-      if (a === b) return render({ text: 'Pick two different people.' });
-      const pairs = [[a, b]]; if (document.getElementById('exBoth').checked) pairs.push([b, a]);
-      pairs.forEach(p => { if (!state.excl.some(([x, y]) => x === p[0] && y === p[1])) state.excl.push(p); });
-      state.links = null; save(); render();
-    };
-    app.querySelectorAll('[data-del-ex]').forEach(b => b.onclick = () => {
-      state.excl.splice(+b.dataset.delEx, 1); state.links = null; save(); render();
-    });
-    ['budget', 'date', 'base'].forEach(id => document.getElementById(id).oninput = e => {
-      state[id] = e.target.value; state.links = null; save();
-    });
-    document.getElementById('drawBtn').onclick = () => {
-      if (state.links && !confirmRedo()) return;
-      const base = state.base.trim();
-      if (!/^https?:\/\//i.test(base)) return render({ text: 'Fill in the web address where this page is hosted first (step 3).' });
-      const result = draw(n, state.excl);
-      if (!result) return render({ text: "No valid draw is possible with these exclusions. Try removing one." });
-      const clean = base.split('#')[0];
-      state.links = {};
-      n.forEach(g => {
-        const payload = { g, r: result[g] };
-        if (state.budget.trim()) payload.b = state.budget.trim();
-        if (state.date.trim()) payload.d = state.date.trim();
-        state.links[g] = clean + '#g=' + scramble(payload);
+        ${state.drawn ? `
+        <div class="card">
+          <div class="row" style="justify-content:space-between">
+            <h2 style="margin:0;flex:1 1 auto">5. Who has opened it ${status ? `<span class="muted">(${opened} of ${status.length})</span>` : ''}</h2>
+            <button class="small" id="refresh" style="flex:0 0 auto">Refresh</button>
+          </div>
+          ${statusErr ? `<p class="err">Couldn't load: ${esc(statusErr)}</p>` : ''}
+          ${status ? `<ul class="list">${status.map(s => `<li>
+            <span>${esc(s.name)}</span>
+            <span style="display:flex;gap:8px;align-items:center;flex:0 0 auto">
+              ${s.opened
+                ? `<span class="pill yes">Opened ${esc(new Date(s.opened).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}</span>
+                   <button class="small" data-unlock="${esc(s.name)}">Reset</button>`
+                : `<span class="pill">Not yet</span>`}
+            </span></li>`).join('')}</ul>
+            <p class="muted">Reset lets that person open it again, e.g. if they forgot who they got.</p>` : '<p class="muted">Loading…</p>'}
+        </div>` : ''}`;
+
+      document.getElementById('addName').onsubmit = e => {
+        e.preventDefault();
+        const v = document.getElementById('nameIn').value.trim();
+        if (!v) return;
+        if (n.some(x => x.toLowerCase() === v.toLowerCase())) return render({ text: v + ' is already on the list.' });
+        n.push(v); save(); render();
+        document.getElementById('nameIn').focus();
+      };
+      app.querySelectorAll('[data-del-name]').forEach(b => b.onclick = () => {
+        const gone = n.splice(+b.dataset.delName, 1)[0];
+        state.excl = state.excl.filter(([a, c]) => a !== gone && c !== gone);
+        save(); render();
       });
-      save(); render({ ok: true, text: 'Done! Everyone has a match.' });
-    };
-    app.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
-      const url = state.links[b.dataset.copy];
-      try { await navigator.clipboard.writeText(url); b.textContent = 'Copied!'; }
-      catch (e) { prompt('Copy this link:', url); }
-      setTimeout(() => b.textContent = 'Copy link', 1500);
-    });
+      document.getElementById('addEx').onclick = () => {
+        const a = document.getElementById('exA').value, b = document.getElementById('exB').value;
+        if (!a || !b) return render({ text: 'Pick two people for the exclusion.' });
+        if (a === b) return render({ text: 'Pick two different people.' });
+        const pairs = [[a, b]]; if (document.getElementById('exBoth').checked) pairs.push([b, a]);
+        pairs.forEach(p => { if (!state.excl.some(([x, y]) => x === p[0] && y === p[1])) state.excl.push(p); });
+        save(); render();
+      };
+      app.querySelectorAll('[data-del-ex]').forEach(b => b.onclick = () => {
+        state.excl.splice(+b.dataset.delEx, 1); save(); render();
+      });
+      ['budget', 'date', 'api'].forEach(id => { const el = document.getElementById(id);
+        if (el) el.oninput = e => { state[id] = e.target.value; save(); }; });
+
+      document.getElementById('drawBtn').onclick = async () => {
+        if (state.drawn && !redoArmed) {
+          redoArmed = true;
+          return render({ text: 'Redoing the draw gives everyone a new match and clears who has opened it. Click "Redo the draw" again to confirm.' });
+        }
+        redoArmed = false;
+        if (!apiUrl()) return render({ text: 'Paste the Google Sheet web app URL first (step 3).' });
+        const result = draw(n, state.excl);
+        if (!result) return render({ text: 'No valid draw is possible with these exclusions. Try removing one.' });
+        try {
+          await call({ action: 'publish', key: state.key, budget: state.budget.trim(), date: state.date.trim(),
+                       pairs: n.map(g => ({ name: g, match: result[g] })) });
+        } catch (e) {
+          return render({ text: e.message === 'Wrong admin key'
+            ? 'This sheet was set up from a different browser. Use that browser, or ask Claude to reset the admin key.'
+            : "Couldn't save the draw: " + e.message });
+        }
+        state.drawn = true; save();
+        await refresh();
+        render({ ok: true, text: 'Done! Everyone has a match.' });
+      };
+      const cs = document.getElementById('copyShare');
+      if (cs) cs.onclick = async () => {
+        try { await navigator.clipboard.writeText(shareUrl); cs.textContent = 'Copied!'; }
+        catch (e) { prompt('Copy this link:', shareUrl); }
+        setTimeout(() => cs.textContent = 'Copy link', 1500);
+      };
+      const rf = document.getElementById('refresh');
+      if (rf) rf.onclick = refresh;
+      app.querySelectorAll('[data-unlock]').forEach(b => b.onclick = async () => {
+        try { await call({ action: 'unlock', key: state.key, name: b.dataset.unlock }); } catch (e) {}
+        refresh();
+      });
+    }
+    render();
+    refresh();
   }
-  let redoArmed = false;
-  function confirmRedo() {
-    if (redoArmed) { redoArmed = false; return true; }
-    redoArmed = true;
-    render({ text: 'Redoing the draw makes everyone\'s old links wrong. Click "Redo the draw" again to confirm.' });
-    return false;
-  }
-  render();
 })();
 </script>
 </body>
